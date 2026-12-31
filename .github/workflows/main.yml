@@ -1,0 +1,300 @@
+name: Rename inside APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_name:
+        description: "Name to find (case-sensitive)"
+        required: true
+      new_name:
+        description: "Replacement name"
+        required: true
+      new_package:
+        description: "New package name, e.g. com.mystudio.mygame"
+        required: true
+      snippets:
+        description: "Extra snippets, e.g. OG=NG, Old Game=New Game"
+        required: false
+      apk_path:
+        description: "APK, zip, apks, xapk or apkm path, or auto to find it in the repo"
+        required: true
+        default: "auto"
+
+permissions:
+  contents: read
+
+jobs:
+  rename:
+    runs-on: ubuntu-latest
+    env:
+      OLD: ${{ inputs.old_name }}
+      NEW: ${{ inputs.new_name }}
+      PKG: ${{ inputs.new_package }}
+      EXTRA: ${{ inputs.snippets }}
+      APK: ${{ inputs.apk_path }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the files in the repo
+        if: inputs.apk_path == 'auto'
+        run: |
+          python3 - <<'EOF'
+          import os, re, subprocess, sys, zipfile
+
+          found = []
+          for f in subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0"):
+              m = re.search(r"(?<!\d)00([1-4])(?!\d)", os.path.basename(f))
+              if m:
+                  t = int(subprocess.check_output(["git", "log", "-1", "--format=%ct", "--", f]))
+                  found.append((int(m[1]), t, f))
+          def use(path):
+              with open(os.environ["GITHUB_ENV"], "a") as env:
+                  env.write(f"APK={path}\n")
+
+          def bundle(files):
+              with zipfile.ZipFile("joined.bin", "w") as z:
+                  for i, f in enumerate(files):
+                      z.write(f, f"{i}.apk")
+              use("joined.bin")
+
+          def is_apk(f):
+              try:
+                  with zipfile.ZipFile(f) as z:
+                      return "AndroidManifest.xml" in z.namelist()
+              except zipfile.BadZipFile:
+                  return False
+
+          if not found:
+              files = subprocess.check_output(["git", "ls-files", "-z"], text=True).split("\0")
+              apks = [f for f in files if f.lower().endswith((".apk", ".apks", ".xapk", ".apkm", ".zip"))]
+              if not apks:
+                  sys.exit("No APK or 001-004 files found in the repo")
+              print("using:", apks)
+              use(apks[0]) if len(apks) == 1 else bundle(apks)
+              sys.exit()
+
+          # start from the newest upload, ignore parts more than 1 hour away from it
+          newest = max(t for _, t, _ in found)
+          picked = []
+          for n in range(1, 5):
+              near = [(newest - t, f) for k, t, f in found if k == n and newest - t <= 3600]
+              if not near:
+                  break
+              picked.append(min(near)[1])
+          if not picked or any(k > len(picked) and newest - t <= 3600 for k, t, _ in found):
+              sys.exit("A part is missing. Upload all parts within an hour of each other.")
+
+          print("found:", picked)
+          if all(is_apk(f) for f in picked):
+              bundle(picked)  # separate split APKs
+          else:
+              with open("joined.bin", "wb") as out:
+                  for f in picked:
+                      with open(f, "rb") as part:
+                          out.write(part.read())
+              if not zipfile.is_zipfile("joined.bin"):
+                  sys.exit("The parts do not add up to an APK or zip. Is one missing?")
+              use("joined.bin")
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Get apktool
+        run: curl -fL -o apktool.jar https://github.com/iBotPeaches/Apktool/releases/download/v2.11.1/apktool_2.11.1.jar
+
+      - name: Decode APK
+        run: |
+          # zip / apks / xapk / apkm: take the APK out, or merge split APKs into one
+          if ! unzip -Z1 "$APK" | grep -qx AndroidManifest.xml; then
+            unzip -q "$APK" -d outer
+            mkdir splits
+            find outer -name '*.apk' -exec cp {} splits/ \;
+            count=$(ls splits | wc -l)
+            if [ "$count" = 0 ]; then echo "No APK found inside"; exit 1; fi
+            if [ "$count" = 1 ]; then
+              APK="$(ls splits/*.apk)"
+            else
+              curl -fL -o apkeditor.jar https://github.com/REAndroid/APKEditor/releases/download/V1.4.5/APKEditor-1.4.5.jar
+              java -jar apkeditor.jar m -i splits -o merged.apk
+              APK=merged.apk
+            fi
+          fi
+          java -jar apktool.jar d "$APK" -o decoded
+
+      - name: Replace name
+        run: |
+          python3 - <<'EOF'
+          import os, re, pathlib, sys, random, shutil, string, zipfile
+
+          old, new, pkg = os.environ["OLD"], os.environ["NEW"], os.environ["PKG"]
+          for n in (old, new):
+              if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", n):
+                  sys.exit("Names: letters, numbers and _ only, starting with a letter.")
+          if not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", pkg):
+              sys.exit("Package must look like com.mystudio.mygame")
+
+          root = pathlib.Path("decoded")
+          skip = root / "original"
+          # open zips inside the game, including zips inside zips
+          zipped = {}
+          def unpack(folder):
+              for f in list(folder.rglob("*")):
+                  if not f.is_file() or skip in f.parents:
+                      continue
+                  with f.open("rb") as h:
+                      if h.read(4) != b"PK\x03\x04":
+                          continue
+                  d = f.with_name(f.name + "__ZIPDIR")
+                  try:
+                      with zipfile.ZipFile(f) as z:
+                          z.extractall(d)
+                          zipped.update({i.filename: i.compress_type for i in z.infolist()})
+                  except Exception as e:
+                      shutil.rmtree(d, ignore_errors=True)
+                      print(f"::warning::Could not open {f}: {e}")
+                      continue
+                  f.unlink()
+                  unpack(d)
+          unpack(root)
+
+          manifest = (root / "AndroidManifest.xml").read_text("utf-8")
+          old_pkg = re.search(r'\bpackage="([^"]+)"', manifest)[1]
+
+          blobs = []
+          for f in root.rglob("*"):
+              if f.is_file() and skip not in f.parents:
+                  d = f.read_bytes()
+                  if b"\0" in d:
+                      blobs.append(d.lower())
+
+          def in_binary(word):
+              forms = {word, word.replace(".", "/"), word.replace(".", "_")}
+              return any(x.lower().encode(e) in d for d in blobs for x in forms for e in ("utf-8", "utf-16-le"))
+
+          # if binary files hold the old word, the new one must be the same length
+          def fit(a, b):
+              if len(a) == len(b) or not in_binary(a):
+                  return b
+              pad = "".join(random.choices(string.ascii_lowercase, k=max(0, len(a) - len(b))))
+              out = (b + pad)[:len(a)]
+              if out[-1] == ".":
+                  out = out[:-1] + random.choice(string.ascii_lowercase)
+              print(f"::notice::'{b}' became '{out}' to match the length of '{a}'")
+              return out
+
+          new = fit(old, new)
+          pkg = fit(old_pkg, pkg)
+          pairs = {}
+          for sep in (".", "/", "_"):
+              pairs[old_pkg.replace(".", sep)] = pkg.replace(".", sep)
+
+          # studio part of the package, wherever else it appears
+          a_parts, b_parts = old_pkg.split("."), pkg.split(".")
+          if len(a_parts) > 2 and len(b_parts) > 2:
+              studio = a_parts[1]
+              if len(studio) > 3 and studio not in ("game", "games", "android", "google", "unity"):
+                  b_studio = fit(studio, b_parts[1])
+                  pairs.setdefault(studio, b_studio)
+                  pairs.setdefault(studio.capitalize(), b_studio.capitalize())
+
+          pairs.setdefault(old, new)
+          pairs.setdefault(old.lower(), new.lower())
+          pairs.setdefault(old.upper(), new.upper())
+          for item in filter(None, (x.strip() for x in os.environ.get("EXTRA", "").split(","))):
+              a, _, b = (x.strip() for x in item.partition("="))
+              ok = all(re.fullmatch(r"[A-Za-z0-9_ ]+", x) for x in (a, b))
+              if not ok or len(a) < 2 or (" " in b and " " not in a):
+                  sys.exit(f"Bad snippet '{item}': use old=new, 2+ characters, spaces only if the old one has them")
+              b = fit(a, b)
+              pairs.setdefault(a, b)
+              pairs.setdefault(a.lower(), b.lower())
+              pairs.setdefault(a.upper(), b.upper())
+          pattern = re.compile("|".join(map(re.escape, sorted(pairs, key=len, reverse=True))))
+          swap = lambda s: pattern.subn(lambda m: pairs[m[0]], s)
+
+          total, leftovers = 0, []
+
+          for path in root.rglob("*"):
+              if not path.is_file() or skip in path.parents:
+                  continue
+              data = path.read_bytes()
+              try:
+                  if b"\0" in data:
+                      raise UnicodeDecodeError("utf-8", b"", 0, 1, "binary")
+                  text, n = swap(data.decode("utf-8"))
+                  out = text.encode("utf-8")
+              except UnicodeDecodeError:
+                  # binary files: only a same-length swap keeps offsets intact
+                  out, n, found = data, 0, False
+                  for a, b in pairs.items():
+                      for enc in ("utf-8", "utf-16-le"):
+                          x, y = a.encode(enc), b.encode(enc)
+                          if x in out:
+                              if len(x) == len(y):
+                                  n += out.count(x)
+                                  out = out.replace(x, y)
+                              else:
+                                  found = True
+                  if found:
+                      leftovers.append(str(path))
+              if n:
+                  path.write_bytes(out)
+                  total += n
+
+          # move code folders to the new package path
+          for base in root.glob("smali*"):
+              src = base.joinpath(*old_pkg.split("."))
+              dst = base.joinpath(*pkg.split("."))
+              if src.is_dir() and src != dst:
+                  tmp = base / "_moving"
+                  shutil.move(src, tmp)
+                  dst.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.move(tmp, dst)
+
+          # rename files and folders, deepest first
+          for path in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+              if len(path.relative_to(root).parts) < 2 or skip in path.parents:
+                  continue
+              name, n = swap(path.name)
+              if n:
+                  target = path.with_name(name)
+                  if target.exists():
+                      sys.exit(f"Name clash: {target} already exists. Pick another new name.")
+                  path.rename(target)
+                  total += n
+
+          # zip them back up, innermost first
+          kinds = {swap(k)[0]: v for k, v in zipped.items()}
+          for d in sorted(root.rglob("*__ZIPDIR"), key=lambda p: len(p.parts), reverse=True):
+              with zipfile.ZipFile(d.with_name(d.name[:-len("__ZIPDIR")]), "w") as z:
+                  for f in sorted(d.rglob("*")):
+                      if f.is_file():
+                          name = f.relative_to(d).as_posix()
+                          z.write(f, name, kinds.get(name, zipfile.ZIP_DEFLATED))
+              shutil.rmtree(d)
+
+          print("replacements:", total)
+          for f in leftovers:
+              print(f"::warning::Old name still inside binary file (lengths differ): {f}")
+          if total == 0:
+              sys.exit("Name not found.")
+          EOF
+
+      - name: Rebuild, align and sign
+        run: |
+          java -jar apktool.jar b decoded -o unsigned.apk
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/zipalign" -p -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore temp.jks -storepass android -keypass android \
+            -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Temp"
+          "$BT/apksigner" sign --ks temp.jks --ks-pass pass:android --out renamed.apk aligned.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: renamed-apk
+          path: renamed.apk
